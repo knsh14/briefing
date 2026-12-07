@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""Fetch today's new papers from arxiv RSS feeds.
+"""Fetch the latest announced new papers from arxiv RSS feeds.
 
 Usage:
     python fetch_arxiv.py                          # Use default categories.json
     python fetch_arxiv.py categories.json          # Use specified config
     python fetch_arxiv.py cs.AI cs.CV stat         # Fetch specific categories only
 
-Output: JSON to stdout with papers grouped by category.
+Output: JSON to stdout with papers grouped by category. Each category has
+"announced" (the feed's announcement date) and "error" (null on success), so
+an empty feed can be told apart from a failed fetch.
 """
 
 import json
@@ -15,6 +17,7 @@ import re
 import sys
 import time
 import urllib.request
+from email.utils import parsedate_to_datetime
 from html import unescape
 from xml.etree import ElementTree
 
@@ -23,7 +26,9 @@ from xml.etree import ElementTree
 # Constants
 # ---------------------------------------------------------------------------
 
-RSS_BASE = "https://export.arxiv.org/rss/{category}"
+# rss.arxiv.org is the current feed host. export.arxiv.org started answering
+# 403 to these requests, so it is no longer used.
+RSS_BASE = "https://rss.arxiv.org/rss/{category}"
 MAX_PAPERS = 10
 DELAY_SECONDS = 3  # arxiv requests >=3 s between calls
 MAX_RETRIES = 3
@@ -132,14 +137,17 @@ def clean_title(raw: str) -> str:
 # ---------------------------------------------------------------------------
 
 
-def fetch_url(url: str) -> bytes | None:
-    """Fetch URL content with retry and exponential backoff."""
+def fetch_url(url: str) -> tuple[bytes | None, str | None]:
+    """Fetch URL content with retry and exponential backoff.
+
+    Returns (content, None) on success and (None, error message) on failure.
+    """
     req = urllib.request.Request(url, headers={"User-Agent": "arxiv-digest/1.0"})
     backoff = RETRY_BACKOFF
     for attempt in range(1, MAX_RETRIES + 1):
         try:
             with urllib.request.urlopen(req, timeout=30) as resp:
-                return resp.read()
+                return resp.read(), None
         except Exception as exc:
             if attempt < MAX_RETRIES:
                 print(f"[WARN] Attempt {attempt}/{MAX_RETRIES} failed for {url}: {exc}", file=sys.stderr)
@@ -147,17 +155,36 @@ def fetch_url(url: str) -> bytes | None:
                 backoff *= 2
             else:
                 print(f"[WARN] All {MAX_RETRIES} attempts failed for {url}: {exc}", file=sys.stderr)
-                return None
+                return None, str(exc)
+    return None, "unreachable"
 
 
-def fetch_category(category: str) -> list[dict]:
-    """Return up to MAX_PAPERS new papers for *category* from the RSS feed."""
+def announced_date(root: ElementTree.Element) -> str | None:
+    """Return the channel's announcement date (YYYY-MM-DD) from <pubDate>."""
+    el = root.find("channel/pubDate")
+    if el is None or not el.text:
+        return None
+    try:
+        return parsedate_to_datetime(el.text.strip()).date().isoformat()
+    except (TypeError, ValueError):
+        return None
+
+
+def fetch_category(category: str) -> tuple[list[dict], str | None, str | None]:
+    """Return (papers, announced date, error) for *category* from the RSS feed.
+
+    papers holds up to MAX_PAPERS new submissions. error is None on success.
+    """
     url = RSS_BASE.format(category=category)
-    xml_bytes = fetch_url(url)
+    xml_bytes, error = fetch_url(url)
     if xml_bytes is None:
-        return []
+        return [], None, error
 
-    root = ElementTree.fromstring(xml_bytes)
+    try:
+        root = ElementTree.fromstring(xml_bytes)
+    except ElementTree.ParseError as exc:
+        print(f"[WARN] Unparseable feed for {url}: {exc}", file=sys.stderr)
+        return [], None, f"unparseable feed: {exc}"
 
     papers: list[dict] = []
     for item in root.iter("item"):
@@ -195,7 +222,7 @@ def fetch_category(category: str) -> list[dict]:
         if len(papers) >= MAX_PAPERS:
             break
 
-    return papers
+    return papers, announced_date(root), None
 
 
 # ---------------------------------------------------------------------------
@@ -228,7 +255,7 @@ def main() -> None:
     seen_links: set[str] = set()
     for i, cat in enumerate(categories):
         print(f"Fetching {cat} … ({i + 1}/{len(categories)})", file=sys.stderr)
-        papers = fetch_category(cat)
+        papers, announced, error = fetch_category(cat)
 
         # Drop papers already emitted for an earlier category so subcategory
         # digests only cover papers not in their parent category.
@@ -242,10 +269,21 @@ def main() -> None:
 
         results[cat] = {
             "label": labels.get(cat, cat),
+            "announced": announced,
+            "error": error,
             "papers": unique_papers,
         }
         if i < len(categories) - 1:
             time.sleep(DELAY_SECONDS)
+
+    failed = [c for c, r in results.items() if r["error"]]
+    dates = sorted({r["announced"] for r in results.values() if r["announced"]})
+    total = sum(len(r["papers"]) for r in results.values())
+    print(
+        f"Done: {total} papers, announced {', '.join(dates) or 'unknown'}, "
+        f"failed {len(failed)}/{len(results)}" + (f" ({', '.join(failed)})" if failed else ""),
+        file=sys.stderr,
+    )
 
     json.dump(results, sys.stdout, ensure_ascii=False, indent=2)
 
