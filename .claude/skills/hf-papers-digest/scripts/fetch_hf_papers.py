@@ -16,6 +16,7 @@ up to today in UTC, at most 7 days. Papers of those dates are merged by arxiv id
 the top MAX_PAPERS by upvotes are kept.
 Otherwise (or when that range is a single date) only one date is fetched: --date or
 today in UTC, falling back one day if it has no papers.
+A date after the API's latest issue (it answers HTTP 400) counts as having no papers.
 
 Output: JSON to --out (or stdout). Progress and errors go to stderr.
 """
@@ -26,6 +27,7 @@ import os
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 from datetime import date, datetime, timedelta, timezone
 
@@ -50,6 +52,24 @@ STATE_MARGIN = timedelta(hours=1)  # the digest is committed after fetching and 
 # ---------------------------------------------------------------------------
 
 
+class HttpStatusError(RuntimeError):
+    """The server answered with an HTTP error status; `body` is the response text."""
+
+    def __init__(self, url: str, status: int, body: str):
+        super().__init__(f"GET {url} failed: HTTP {status}: {body[:300]}")
+        self.status = status
+        self.body = body
+
+
+def is_unpublished_date(status: int, body: str) -> bool:
+    """True for the 400 the API returns for a date after its latest issue.
+
+    The newest issue lags the UTC date by up to a day, so today's UTC date can be
+    rejected with: "date" must be less than or equal to "<latest issue>".
+    """
+    return status == 400 and "must be less than or equal to" in body
+
+
 def http_get_json(url: str):
     last_error = None
     for attempt in range(MAX_RETRIES):
@@ -57,11 +77,16 @@ def http_get_json(url: str):
             req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
             with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
                 return json.load(resp)
+        except urllib.error.HTTPError as e:
+            body = e.read().decode("utf-8", "replace")
+            if 400 <= e.code < 500 and e.code != 429:  # a retry gets the same answer
+                raise HttpStatusError(url, e.code, body) from e
+            last_error = f"HTTP {e.code}: {body[:300]}"
         except Exception as e:  # noqa: BLE001 - any network error is retried
             last_error = e
-            print(f"  retry {attempt + 1}/{MAX_RETRIES} {url}: {e}", file=sys.stderr)
-            if attempt < MAX_RETRIES - 1:
-                time.sleep(RETRY_BACKOFF * 2**attempt)
+        print(f"  retry {attempt + 1}/{MAX_RETRIES} {url}: {last_error}", file=sys.stderr)
+        if attempt < MAX_RETRIES - 1:
+            time.sleep(RETRY_BACKOFF * 2**attempt)
     raise RuntimeError(f"GET {url} failed: {last_error}")
 
 
@@ -168,7 +193,13 @@ def main(argv: list[str] | None = None) -> None:
 
     def fetch(day: str) -> list[dict]:
         print(f"Fetching daily papers for {day}...", file=sys.stderr)
-        return http_get_json(API_URL.format(date=day)) or []
+        try:
+            return http_get_json(API_URL.format(date=day)) or []
+        except HttpStatusError as e:
+            if not is_unpublished_date(e.status, e.body):
+                raise
+            print(f"  no issue for {day} yet, treating it as empty", file=sys.stderr)
+            return []
 
     if args.date or not args.state_dir:
         dates = [date.fromisoformat(args.date) if args.date else datetime.now(timezone.utc).date()]

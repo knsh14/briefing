@@ -101,3 +101,20 @@ def test_merge_papers_dedupes_by_id_keeps_top_upvotes_and_limits():
     day2 = parse_papers([entry("2609.1", 9), entry("2609.3", 7)])
     merged = merge_papers([day1, day2], limit=2)
     assert [(p["arxiv_id"], p["upvotes"]) for p in merged] == [("2609.1", 9), ("2609.3", 7)]
+
+
+FUTURE_DATE_BODY = '{"error":"✖ \\"date\\" must be less than or equal to \\"2026-12-14T00:00:00.000Z\\"\\n  → at date"}'
+
+
+def test_is_unpublished_date_matches_the_400_for_a_date_after_the_latest_issue():
+    from fetch_hf_papers import is_unpublished_date
+
+    assert is_unpublished_date(400, FUTURE_DATE_BODY)
+
+
+def test_is_unpublished_date_rejects_other_errors():
+    from fetch_hf_papers import is_unpublished_date
+
+    assert not is_unpublished_date(400, '{"error":"\\"date\\" must be a valid date"}')
+    assert not is_unpublished_date(500, FUTURE_DATE_BODY)
+    assert not is_unpublished_date(400, "")
